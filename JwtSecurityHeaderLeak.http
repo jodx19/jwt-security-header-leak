@@ -1,0 +1,6 @@
+@JwtSecurityHeaderLeak_HostAddress = http://localhost:5252
+
+GET {{JwtSecurityHeaderLeak_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
