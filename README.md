@@ -1,65 +1,54 @@
-# JWT WWW-Authenticate Header Leak
+# JWT WWW-Authenticate Header Reflection (PoC)
 
-إثبات لمشكلة أمان في `JwtBearerHandler` في ASP.NET Core — حيث أن الـ `WWW-Authenticate` Response Header **يعكس بيانات من JWT التوكن** (user input) بدون sanitize.
+A small ASP.NET Core minimal API that demonstrates the behavior described in [dotnet/aspnetcore#57356](https://github.com/dotnet/aspnetcore/issues/57356): when `JwtBearerHandler` rejects a token, the `WWW-Authenticate` response header can include values taken from the token itself, such as the issuer.
 
-> مستند على الإيشو الأصلي: [dotnet/aspnetcore#57356](https://github.com/dotnet/aspnetcore/issues/57356)
+This repository is a proof of concept for that issue. It is not a library and it does not change ASP.NET Core.
 
----
+## What it shows
 
-## المشكلة
+The app protects `/secure` with JWT bearer authentication and accepts only issuer `valid-issuer` and audience `valid-audience`. It then builds its own tokens with a different issuer, calls `/secure` with them, and reports the `WWW-Authenticate` header it gets back.
 
-لما يتبعت JWT توكن غير صالح (issuer أو audience غلط)، الـ `JwtBearerHandler` بيرد بـ 401 ومعاها `WWW-Authenticate` header فيه `error_description` جاي من التوكن نفسه.
-
-**مثال:**
-بعمل JWT فيه:
-
-```json
-{ "iss": "EVIL_ISSUER_LEAKED", "aud": "valid-audience" }
-```
-
-السيرفر يرد:
+With the issuer set to `EVIL_ISSUER_LEAKED`, the response header contains that attacker-chosen value:
 
 ```
 HTTP/1.1 401 Unauthorized
 WWW-Authenticate: Bearer error="invalid_token", error_description="The issuer 'EVIL_ISSUER_LEAKED' is invalid"
 ```
 
-لاحظ إن `EVIL_ISSUER_LEAKED` — وهي قيمة أنا اللي حطيتها في التوكن — **رجعت لي في الـ Response Header**. ده يعتبر **Leak للمعلومات** و **فتحة لـ Header Injection**.
+The risk areas described in the original write-up:
 
----
+| Area | Concern |
+| --- | --- |
+| Reflection | Client-supplied token values are echoed back in a response header. |
+| Header injection | An issuer containing line-break characters is a possible injection vector. |
+| Log poisoning | If an app logs `error_description`, token-controlled text ends up in its logs. |
+| Error status | Control characters in the issuer can lead to a failed request instead of a clean 401. |
 
-## المخاطر
+The behavior of newer ASP.NET Core versions may differ from what the issue reported. Check the issue thread for its current status.
 
-| الخطورة | الشرح |
-|---------|-------|
-| **معلومات** | أي حد يقدر يختبر ويشوف إيه القيم اللي بيرجعها السيرفر |
-| **Header Injection** | لو حطيت `\r\n` في issuer، تقدر تحقن Header كامل (Kestrel بيمنعها ويجيب 500) |
-| **Log Poisoning** | لو السيرفر يسجل `error_description` في الـ Log، تقدر تحقن سطور في الـ Log |
-| **500 بدل 401** | لو فيه control characters، السيرفر يرمي Exception ويجيب 500 Internal Error بدال 401 |
+## Endpoints
 
----
+| Route | Description |
+| --- | --- |
+| `GET /secure` | Requires a valid bearer token. |
+| `GET /poc/leak` | Sends a token with issuer `EVIL_ISSUER_LEAKED` to `/secure` and returns the status code and `WWW-Authenticate` header. |
+| `GET /poc/crash` | Sends a token whose issuer contains line-break characters and returns the result, or the error if the request fails. |
 
-## إزاي تشغل الـ Demo
-
-```
-dotnet run
-```
-
-### الـ Endpoints
-
-| المسار | الوصف |
-|--------|-------|
-| `GET /secure` | يحتاج Bearer token صالح |
-| `GET /poc/leak` | يبعت JWT بـ issuer = `EVIL_ISSUER_LEAKED` ويريك الـ Leak |
-| `GET /poc/crash` | يبعت JWT بـ issuer فيه `\n\r` ويوريك لو السيرفر انهار |
-
-### مثال تشغيل
+## Run it
 
 ```bash
-#第一 الـ Leak
-curl http://localhost:5001/poc/leak
+dotnet run --urls http://localhost:5001
+```
 
-# النتيجة:
+Then:
+
+```bash
+curl http://localhost:5001/poc/leak
+```
+
+Example response shape:
+
+```json
 {
   "statusCode": 401,
   "wwwAuthenticate": "Bearer error=\"invalid_token\", error_description=\"The issuer 'EVIL_ISSUER_LEAKED' is invalid\"",
@@ -67,64 +56,27 @@ curl http://localhost:5001/poc/leak
 }
 ```
 
----
+An `.http` file is included for sending the same requests from an editor.
 
-## إزاي الكود شغال
+## How it works
 
-### 1. Setup JWT
+- `Program.cs` configures `AddJwtBearer` with issuer and audience validation and a dummy symmetric key that is only used for this demo.
+- `CreateJwt` builds an HS256 token by hand with the issuer and audience you choose.
+- `SendAndCapture` calls `/secure` with that token and reads the `WWW-Authenticate` header from the response.
 
-```csharp
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(options =>
-    {
-        options.TokenValidationParameters = new TokenValidationParameters
-        {
-            ValidateIssuer = true,
-            ValidIssuer = "valid-issuer",
-            ValidateAudience = true,
-            ValidAudience = "valid-audience"
-        };
-    });
-```
+## Suggested mitigation
 
-السيرفر يقبل فقط التوكن الـ Issuer = `valid-issuer` و Audience = `valid-audience`.
-
-### 2. إنشاء JWT خبيث
-
-دالة `CreateJwt` بتركب JWT يدويًا بـ issuer اللي أنا عايزه (حتى لو خبيث) وتوقعه بـ HMACSHA256.
-
-### 3. إرسال واستقبال
-
-دالة `SendAndCapture`:
-1. تبعت التوكن لـ `/secure`
-2. تقرأ الـ `WWW-Authenticate` header من الرد
-3. لو لقت `EVIL` جواها → ده الـ Leak
-
----
-
-## الحل
-
-في الإيشو الأصلي، الحل المقترح هو:
-- **Sanitize** الـ `error_description` قبل ما تنحط في Header
-- لو القيمة فيها حروف مش مسموح بها، استخدم **رسالة عامة** (generic message)
-- ما تعرضش `InvalidIssuer` أو `InvalidAudience` من التوكن مباشرة
+From the original issue: sanitize token-derived values before writing them into the header, and fall back to a generic message when a value contains characters that are not safe for a header.
 
 ```csharp
-// مثال للحل:
 var sanitizedIssuer = SanitizeForHeader(validationFailure.InvalidIssuer);
-errorDescription = sanitizedIssuer != null 
-    ? $"The issuer '{sanitizedIssuer}' is invalid" 
+errorDescription = sanitizedIssuer != null
+    ? $"The issuer '{sanitizedIssuer}' is invalid"
     : "The issuer is invalid";
 ```
 
----
+`SanitizeForHeader` is illustrative and is not defined in this repository.
 
-## التشغيل
+## Note
 
-```bash
-dotnet run --urls http://localhost:5001
-```
-
-ثم افتح:
-- `http://localhost:5001/poc/leak` — يشوف الـ Leak
-- `http://localhost:5001/poc/crash` — يشوف الـ Crash (500) مع control characters
+The signing key in `Program.cs` is a dummy value for the demo. Do not reuse it.
